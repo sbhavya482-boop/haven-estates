@@ -1,0 +1,16 @@
+{
+  "name": "Haven Estates India",
+  "short_name": "Haven Estates",
+  "description": "AI-powered Indian luxury real estate, 3D interior architect, Vastu simulator, and wealth forecasting.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8f7f3",
+  "theme_color": "#20332d",
+  "icons": [
+    {
+      "src": "/images/hero.jpg",
+      "sizes": "512x512",
+      "type": "image/jpeg"
+    }
+  ]
+}
