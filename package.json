@@ -7,9 +7,10 @@
     "dev": "concurrently \"node --watch server/index.js\" \"vite --host 0.0.0.0\"",
     "build": "vite build",
     "start": "node server/index.js",
-    "test": "node --test server/properties.test.js server/concierge.test.js server/interiorAi.test.js server/sunVastu.test.js server/wealthCalc.test.js server/db.test.js"
+    "test": "node --test server/properties.test.js server/concierge.test.js server/interiorAi.test.js server/sunVastu.test.js server/wealthCalc.test.js server/db.test.js server/api.test.js"
   },
   "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
     "express": "^5.1.0",
     "lucide-react": "^0.468.0",
     "react": "^19.0.0",

@@ -829,7 +829,7 @@ function Login({ target = '/admin', close, onLogin }) {
     <Modal title={target === '/interior-dashboard' ? 'Interior Studio Login' : 'Workspace Login'} close={close}>
       <div className="concierge-intro">
         <LockKeyhole size={22}/>
-        <p>Secured with scrypt password hashing & SQLite sessions. Sign in as Property Admin or Interior Designer.</p>
+        <p>Secured with scrypt password hashing & Neon PostgreSQL sessions. Sign in as Property Admin or Interior Designer.</p>
       </div>
       <div className="demo-role-pills">
         <button type="button" onClick={() => fillDemo('admin@havenestates.com', 'HavenDemo2027')}>Fill Admin Demo</button>

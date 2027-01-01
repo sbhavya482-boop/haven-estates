@@ -412,7 +412,7 @@ export function PropertyAdminDashboard({ api, post, money, rupees, Modal, onExit
           {health && (
             <div className="sys-health-strip">
               <span className="sh-dot"/>
-              <span><strong>Database:</strong> {health.database?.toUpperCase()} (Live)</span>
+              <span><strong>Database:</strong> {health.database?.toUpperCase()} ({health.connected === false ? 'Offline' : 'Live'})</span>
               <span><strong>Security:</strong> scrypt + RBAC Sessions</span>
               <span><strong>AI Chat:</strong> {health.aiCapabilities?.llm ? 'Cloud LLM Streaming' : 'Local Human AI Streaming'}</span>
               <span><strong>AI Renders:</strong> {health.aiCapabilities?.imageGen ? 'Cloud Image Gen Active' : 'Studio Filter Mode'}</span>

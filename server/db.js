@@ -1,12 +1,7 @@
-import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, readFileSync, existsSync } from 'node:fs';
-import { randomBytes, scryptSync, timingSafeEqual, randomUUID } from 'node:crypto';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { neon } from '@neondatabase/serverless';
+import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import { properties as seedProperties } from './properties.js';
 import { interiorProjects as seedProjects } from './interiors.js';
-
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 export function hashPassword(password, salt = randomBytes(16).toString('hex')) {
   const hash = scryptSync(String(password), salt, 64).toString('hex');
@@ -22,390 +17,544 @@ export function verifyPassword(password, stored) {
   return timingSafeEqual(expected, actual);
 }
 
-function readJsonSafe(filePath) {
-  if (!existsSync(filePath)) return null;
-  try { return JSON.parse(readFileSync(filePath, 'utf8')); } catch { return null; }
+function safeJsonParse(raw, fallback) {
+  if (raw == null) return fallback;
+  if (typeof raw !== 'string') return raw;
+  try { return JSON.parse(raw); } catch { return fallback; }
 }
 
-function readJsonlSafe(filePath) {
-  if (!existsSync(filePath)) return [];
-  try {
-    return readFileSync(filePath, 'utf8')
-      .split('\n')
-      .filter(Boolean)
-      .map(line => JSON.parse(line));
-  } catch { return []; }
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    email TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL CHECK(role IN ('admin', 'designer')),
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    email TEXT NOT NULL,
+    role TEXT NOT NULL,
+    expires_at BIGINT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS properties (
+    id TEXT PRIMARY KEY,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    name TEXT NOT NULL,
+    location TEXT NOT NULL,
+    city TEXT NOT NULL,
+    type TEXT NOT NULL,
+    price DOUBLE PRECISION NOT NULL,
+    beds INTEGER NOT NULL,
+    baths INTEGER NOT NULL,
+    area DOUBLE PRECISION NOT NULL,
+    image TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    furnishing TEXT NOT NULL,
+    possession TEXT NOT NULL,
+    amenities TEXT NOT NULL,
+    description TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS inquiries (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    message TEXT NOT NULL,
+    property_id TEXT,
+    stage TEXT NOT NULL DEFAULT 'New',
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS visits (
+    id TEXT PRIMARY KEY,
+    property_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    phone TEXT NOT NULL DEFAULT '',
+    date TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'Confirmed',
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS interior_projects (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    client TEXT NOT NULL,
+    city TEXT NOT NULL,
+    style_id TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    area DOUBLE PRECISION NOT NULL,
+    budget DOUBLE PRECISION NOT NULL,
+    stage TEXT NOT NULL,
+    progress INTEGER NOT NULL,
+    designer TEXT NOT NULL,
+    due_date TEXT NOT NULL,
+    rooms INTEGER NOT NULL,
+    last_client_approval TEXT,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS consultations (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    phone TEXT NOT NULL DEFAULT '',
+    city TEXT NOT NULL DEFAULT '',
+    style_id TEXT NOT NULL,
+    tier TEXT NOT NULL,
+    area DOUBLE PRECISION NOT NULL DEFAULT 0,
+    budget DOUBLE PRECISION NOT NULL DEFAULT 0,
+    rooms TEXT NOT NULL DEFAULT '[]',
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+  )`,
+];
+
+// Row mappers
+const mapProperty = r => r ? {
+  id: r.id,
+  name: r.name,
+  location: r.location,
+  city: r.city,
+  type: r.type,
+  price: Number(r.price),
+  beds: Number(r.beds),
+  baths: Number(r.baths),
+  area: Number(r.area),
+  image: r.image,
+  tag: r.tag,
+  furnishing: r.furnishing,
+  possession: r.possession,
+  amenities: safeJsonParse(r.amenities, []),
+  description: r.description,
+} : null;
+
+const mapInquiry = r => r ? {
+  id: r.id,
+  name: r.name,
+  email: r.email,
+  message: r.message,
+  propertyId: r.property_id,
+  stage: r.stage,
+  createdAt: r.created_at,
+} : null;
+
+const mapVisit = r => r ? {
+  id: r.id,
+  propertyId: r.property_id,
+  name: r.name,
+  email: r.email,
+  phone: r.phone,
+  date: r.date,
+  slot: r.slot,
+  mode: r.mode,
+  notes: r.notes,
+  status: r.status,
+  createdAt: r.created_at,
+} : null;
+
+const mapProject = r => r ? {
+  id: r.id,
+  title: r.title,
+  client: r.client,
+  city: r.city,
+  styleId: r.style_id,
+  tier: r.tier,
+  area: Number(r.area),
+  budget: Number(r.budget),
+  stage: r.stage,
+  progress: Number(r.progress),
+  designer: r.designer,
+  dueDate: r.due_date,
+  rooms: Number(r.rooms),
+  ...(r.last_client_approval ? { lastClientApproval: safeJsonParse(r.last_client_approval, null) } : {}),
+} : null;
+
+const mapConsultation = r => r ? {
+  id: r.id,
+  name: r.name,
+  email: r.email,
+  phone: r.phone,
+  city: r.city,
+  styleId: r.style_id,
+  tier: r.tier,
+  area: Number(r.area),
+  budget: Number(r.budget),
+  rooms: safeJsonParse(r.rooms, []),
+  notes: r.notes,
+  createdAt: r.created_at,
+} : null;
+
+export class DatabaseConfigError extends Error {
+  constructor(message = 'DATABASE_URL environment variable is not configured.') {
+    super(message);
+    this.name = 'DatabaseConfigError';
+    this.statusCode = 503;
+  }
 }
 
-export function createDatabase(dbFilePath) {
-  const target = dbFilePath || process.env.DATABASE_PATH || path.join(root, 'data', 'haven.db');
-  if (target !== ':memory:') {
-    mkdirSync(path.dirname(target), { recursive: true });
-  }
-  const db = new DatabaseSync(target);
-  db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+export function createDatabase(options = {}) {
+  const opts = typeof options === 'string' ? { databaseUrl: options } : (options || {});
+  const injectedQuery = typeof opts.queryFn === 'function' ? opts.queryFn : null;
+  let cachedUrl = opts.databaseUrl || null;
+  let sqlClient = null;
+  let initPromise = null;
 
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      email TEXT UNIQUE NOT NULL,
-      password_hash TEXT NOT NULL,
-      role TEXT NOT NULL CHECK(role IN ('admin', 'designer')),
-      name TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS sessions (
-      token TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL,
-      email TEXT NOT NULL,
-      role TEXT NOT NULL,
-      expires_at INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS properties (
-      id TEXT PRIMARY KEY,
-      sort_order INTEGER NOT NULL DEFAULT 0,
-      name TEXT NOT NULL,
-      location TEXT NOT NULL,
-      city TEXT NOT NULL,
-      type TEXT NOT NULL,
-      price REAL NOT NULL,
-      beds INTEGER NOT NULL,
-      baths INTEGER NOT NULL,
-      area REAL NOT NULL,
-      image TEXT NOT NULL,
-      tag TEXT NOT NULL,
-      furnishing TEXT NOT NULL,
-      possession TEXT NOT NULL,
-      amenities TEXT NOT NULL,
-      description TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS inquiries (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL,
-      message TEXT NOT NULL,
-      property_id TEXT,
-      stage TEXT NOT NULL DEFAULT 'New',
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS visits (
-      id TEXT PRIMARY KEY,
-      property_id TEXT NOT NULL,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL,
-      phone TEXT NOT NULL DEFAULT '',
-      date TEXT NOT NULL,
-      slot TEXT NOT NULL,
-      mode TEXT NOT NULL,
-      notes TEXT NOT NULL DEFAULT '',
-      status TEXT NOT NULL DEFAULT 'Confirmed',
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS interior_projects (
-      id TEXT PRIMARY KEY,
-      title TEXT NOT NULL,
-      client TEXT NOT NULL,
-      city TEXT NOT NULL,
-      style_id TEXT NOT NULL,
-      tier TEXT NOT NULL,
-      area REAL NOT NULL,
-      budget REAL NOT NULL,
-      stage TEXT NOT NULL,
-      progress INTEGER NOT NULL,
-      designer TEXT NOT NULL,
-      due_date TEXT NOT NULL,
-      rooms INTEGER NOT NULL,
-      last_client_approval TEXT,
-      created_at TEXT NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS consultations (
-      id TEXT PRIMARY KEY,
-      name TEXT NOT NULL,
-      email TEXT NOT NULL,
-      phone TEXT NOT NULL DEFAULT '',
-      city TEXT NOT NULL DEFAULT '',
-      style_id TEXT NOT NULL,
-      tier TEXT NOT NULL,
-      area REAL NOT NULL DEFAULT 0,
-      budget REAL NOT NULL DEFAULT 0,
-      rooms TEXT NOT NULL DEFAULT '[]',
-      notes TEXT NOT NULL DEFAULT '',
-      created_at TEXT NOT NULL
-    );
-  `);
-
-  const upsertUser = db.prepare(`
-    INSERT INTO users (id, email, password_hash, role, name, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT(email) DO NOTHING
-  `);
-
-  const adminEmail = (process.env.ADMIN_EMAIL || 'admin@havenestates.com').toLowerCase();
-  const adminPassword = process.env.ADMIN_PASSWORD || 'HavenDemo2027';
-  const designerEmail = (process.env.DESIGNER_EMAIL || 'designer@havenestates.com').toLowerCase();
-  const designerPassword = process.env.DESIGNER_PASSWORD || 'DesignDemo2027';
-  const nowIso = new Date().toISOString();
-
-  upsertUser.run('usr-admin', adminEmail, hashPassword(adminPassword), 'admin', 'Property Admin', nowIso);
-  upsertUser.run('usr-designer', designerEmail, hashPassword(designerPassword), 'designer', 'Lead Interior Designer', nowIso);
-
-  // Seed properties (migrate legacy data/properties.json if present)
-  const propCount = db.prepare('SELECT COUNT(*) AS c FROM properties').get().c;
-  if (propCount === 0) {
-    const legacyProps = readJsonSafe(path.join(root, 'data', 'properties.json'));
-    const list = Array.isArray(legacyProps) && legacyProps.length ? legacyProps : seedProperties;
-    const insProp = db.prepare(`
-      INSERT OR IGNORE INTO properties
-      (id, sort_order, name, location, city, type, price, beds, baths, area, image, tag, furnishing, possession, amenities, description)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    list.forEach((p, idx) => {
-      insProp.run(
-        p.id, idx, p.name, p.location, p.city, p.type, Number(p.price), Number(p.beds),
-        Number(p.baths), Number(p.area), p.image, p.tag || 'Featured',
-        p.furnishing || 'Not specified', p.possession || 'Ready to move',
-        JSON.stringify(Array.isArray(p.amenities) ? p.amenities : []), p.description
-      );
-    });
+  function resolveDatabaseUrl() {
+    return opts.databaseUrl || process.env.DATABASE_URL || '';
   }
 
-  // Seed interior projects (migrate legacy json if present)
-  const projCount = db.prepare('SELECT COUNT(*) AS c FROM interior_projects').get().c;
-  if (projCount === 0) {
-    const legacyProjs = readJsonSafe(path.join(root, 'data', 'interior-projects.json'));
-    const list = Array.isArray(legacyProjs) && legacyProjs.length ? legacyProjs : seedProjects;
-    const insProj = db.prepare(`
-      INSERT OR IGNORE INTO interior_projects
-      (id, title, client, city, style_id, tier, area, budget, stage, progress, designer, due_date, rooms, last_client_approval, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    list.forEach(p => {
-      insProj.run(
-        p.id, p.title, p.client, p.city, p.styleId, p.tier, Number(p.area), Number(p.budget),
-        p.stage, Number(p.progress), p.designer, p.dueDate, Number(p.rooms || 4),
-        p.lastClientApproval ? JSON.stringify(p.lastClientApproval) : null, nowIso
-      );
-    });
+  function getExecutor() {
+    if (injectedQuery) return injectedQuery;
+    const url = resolveDatabaseUrl();
+    if (!url) throw new DatabaseConfigError();
+    if (!sqlClient || cachedUrl !== url) {
+      cachedUrl = url;
+      sqlClient = neon(url);
+      initPromise = null;
+    }
+    return (text, params = []) => sqlClient.query(text, params);
   }
 
-  // Migrate legacy inquiries/visits/consultations once if empty
-  if (db.prepare('SELECT COUNT(*) AS c FROM inquiries').get().c === 0) {
-    const legacyInq = readJsonSafe(path.join(root, 'data', 'inquiries.json')) || readJsonlSafe(path.join(root, 'data', 'inquiries.jsonl'));
-    const insInq = db.prepare(`
-      INSERT OR IGNORE INTO inquiries (id, name, email, message, property_id, stage, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    legacyInq.forEach(i => {
-      insInq.run(
-        i.id || 'inq-' + randomUUID().slice(0, 8), i.name, i.email, i.message,
-        i.propertyId || null, i.stage || 'New', i.createdAt || nowIso
-      );
-    });
+  async function exec(text, params = []) {
+    const query = getExecutor();
+    return query(text, params);
   }
 
-  if (db.prepare('SELECT COUNT(*) AS c FROM visits').get().c === 0) {
-    const legacyVisits = readJsonSafe(path.join(root, 'data', 'visits.json')) || [];
-    const insVisit = db.prepare(`
-      INSERT OR IGNORE INTO visits (id, property_id, name, email, phone, date, slot, mode, notes, status, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    legacyVisits.forEach(v => {
-      insVisit.run(v.id, v.propertyId, v.name, v.email, v.phone || '', v.date, v.slot, v.mode || 'In-Person', v.notes || '', v.status || 'Confirmed', v.createdAt || nowIso);
-    });
+  async function initialize() {
+    for (const statement of SCHEMA_STATEMENTS) {
+      await exec(statement);
+    }
+
+    const adminEmail = (process.env.ADMIN_EMAIL || 'admin@havenestates.com').toLowerCase();
+    const adminPassword = process.env.ADMIN_PASSWORD || 'HavenDemo2027';
+    const designerEmail = (process.env.DESIGNER_EMAIL || 'designer@havenestates.com').toLowerCase();
+    const designerPassword = process.env.DESIGNER_PASSWORD || 'DesignDemo2027';
+    const nowIso = new Date().toISOString();
+
+    await exec(
+      `INSERT INTO users (id, email, password_hash, role, name, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (email) DO NOTHING`,
+      ['usr-admin', adminEmail, hashPassword(adminPassword), 'admin', 'Property Admin', nowIso]
+    );
+    await exec(
+      `INSERT INTO users (id, email, password_hash, role, name, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (email) DO NOTHING`,
+      ['usr-designer', designerEmail, hashPassword(designerPassword), 'designer', 'Lead Interior Designer', nowIso]
+    );
+
+    const propCountRows = await exec('SELECT COUNT(*)::int AS c FROM properties');
+    if (Number(propCountRows[0]?.c || 0) === 0) {
+      for (let idx = 0; idx < seedProperties.length; idx++) {
+        const p = seedProperties[idx];
+        await exec(
+          `INSERT INTO properties
+           (id, sort_order, name, location, city, type, price, beds, baths, area, image, tag, furnishing, possession, amenities, description)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+           ON CONFLICT (id) DO NOTHING`,
+          [
+            p.id, idx, p.name, p.location, p.city, p.type, Number(p.price), Number(p.beds),
+            Number(p.baths), Number(p.area), p.image, p.tag || 'Featured',
+            p.furnishing || 'Not specified', p.possession || 'Ready to move',
+            JSON.stringify(Array.isArray(p.amenities) ? p.amenities : []), p.description,
+          ]
+        );
+      }
+    }
+
+    const projCountRows = await exec('SELECT COUNT(*)::int AS c FROM interior_projects');
+    if (Number(projCountRows[0]?.c || 0) === 0) {
+      for (const p of seedProjects) {
+        await exec(
+          `INSERT INTO interior_projects
+           (id, title, client, city, style_id, tier, area, budget, stage, progress, designer, due_date, rooms, last_client_approval, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+           ON CONFLICT (id) DO NOTHING`,
+          [
+            p.id, p.title, p.client, p.city, p.styleId, p.tier, Number(p.area), Number(p.budget),
+            p.stage, Number(p.progress), p.designer, p.dueDate, Number(p.rooms || 4),
+            p.lastClientApproval ? JSON.stringify(p.lastClientApproval) : null, nowIso,
+          ]
+        );
+      }
+    }
   }
 
-  if (db.prepare('SELECT COUNT(*) AS c FROM consultations').get().c === 0) {
-    const legacyConsults = readJsonlSafe(path.join(root, 'data', 'interiors.jsonl'));
-    const insConsult = db.prepare(`
-      INSERT OR IGNORE INTO consultations (id, name, email, phone, city, style_id, tier, area, budget, rooms, notes, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    legacyConsults.forEach(c => {
-      insConsult.run(
-        c.id || randomUUID(), c.name, c.email, c.phone || '', c.city || '', c.styleId || 'warm-minimal',
-        c.tier || 'signature', Number(c.area || 0), Number(c.budget || 0),
-        JSON.stringify(Array.isArray(c.rooms) ? c.rooms : []), c.notes || '', c.createdAt || nowIso
-      );
-    });
+  async function ensureReady() {
+    getExecutor();
+    if (!initPromise) {
+      initPromise = initialize().catch(err => {
+        initPromise = null;
+        throw err;
+      });
+    }
+    await initPromise;
   }
-
-  // Row mappers
-  const mapProperty = r => r ? {
-    id: r.id, name: r.name, location: r.location, city: r.city, type: r.type,
-    price: r.price, beds: r.beds, baths: r.baths, area: r.area, image: r.image,
-    tag: r.tag, furnishing: r.furnishing, possession: r.possession,
-    amenities: JSON.parse(r.amenities || '[]'), description: r.description,
-  } : null;
-
-  const mapInquiry = r => r ? {
-    id: r.id, name: r.name, email: r.email, message: r.message,
-    propertyId: r.property_id, stage: r.stage, createdAt: r.created_at,
-  } : null;
-
-  const mapVisit = r => r ? {
-    id: r.id, propertyId: r.property_id, name: r.name, email: r.email,
-    phone: r.phone, date: r.date, slot: r.slot, mode: r.mode,
-    notes: r.notes, status: r.status, createdAt: r.created_at,
-  } : null;
-
-  const mapProject = r => r ? {
-    id: r.id, title: r.title, client: r.client, city: r.city,
-    styleId: r.style_id, tier: r.tier, area: r.area, budget: r.budget,
-    stage: r.stage, progress: r.progress, designer: r.designer,
-    dueDate: r.due_date, rooms: r.rooms,
-    ...(r.last_client_approval ? { lastClientApproval: JSON.parse(r.last_client_approval) } : {}),
-  } : null;
-
-  const mapConsultation = r => r ? {
-    id: r.id, name: r.name, email: r.email, phone: r.phone, city: r.city,
-    styleId: r.style_id, tier: r.tier, area: r.area, budget: r.budget,
-    rooms: JSON.parse(r.rooms || '[]'), notes: r.notes, createdAt: r.created_at,
-  } : null;
 
   return {
-    db,
+    isConfigured() {
+      return Boolean(injectedQuery || resolveDatabaseUrl());
+    },
+
+    async ensureReady() {
+      await ensureReady();
+    },
+
+    async checkHealth() {
+      const configured = this.isConfigured();
+      if (!configured) {
+        return {
+          ok: false,
+          configured: false,
+          database: 'neon-postgresql',
+          error: 'DATABASE_URL environment variable is not configured.',
+        };
+      }
+      try {
+        await exec('SELECT 1 AS ok');
+        return {
+          ok: true,
+          configured: true,
+          database: 'neon-postgresql',
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          configured: true,
+          database: 'neon-postgresql',
+          error: err instanceof Error ? err.message : 'Database connection failed.',
+        };
+      }
+    },
+
     // Auth & Sessions
-    authenticateUser(email, password) {
-      const user = db.prepare('SELECT * FROM users WHERE email = ?').get(String(email || '').trim().toLowerCase());
+    async authenticateUser(email, password) {
+      await ensureReady();
+      const rows = await exec(
+        'SELECT * FROM users WHERE email = $1',
+        [String(email || '').trim().toLowerCase()]
+      );
+      const user = rows[0];
       if (!user || !verifyPassword(password, user.password_hash)) return null;
       return { id: user.id, email: user.email, role: user.role, name: user.name };
     },
-    createSession(user, ttlMs = 8 * 60 * 60 * 1000) {
+
+    async createSession(user, ttlMs = 8 * 60 * 60 * 1000) {
+      await ensureReady();
       const token = randomBytes(24).toString('hex');
-      const expiresAt = Date.now() + ttlMs;
-      db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(Date.now());
-      db.prepare('INSERT INTO sessions (token, user_id, email, role, expires_at) VALUES (?, ?, ?, ?, ?)')
-        .run(token, user.id, user.email, user.role, expiresAt);
+      const now = Date.now();
+      const expiresAt = now + ttlMs;
+      await exec('DELETE FROM sessions WHERE expires_at < $1', [now]);
+      await exec(
+        'INSERT INTO sessions (token, user_id, email, role, expires_at) VALUES ($1, $2, $3, $4, $5)',
+        [token, user.id, user.email, user.role, expiresAt]
+      );
       return { token, expiresAt };
     },
-    getSession(token) {
+
+    async getSession(token) {
       if (!token) return null;
-      const row = db.prepare('SELECT * FROM sessions WHERE token = ?').get(token);
-      if (!row || row.expires_at < Date.now()) {
-        if (row) db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+      await ensureReady();
+      const rows = await exec('SELECT * FROM sessions WHERE token = $1', [token]);
+      const row = rows[0];
+      if (!row) return null;
+      const expiresAt = Number(row.expires_at);
+      if (expiresAt < Date.now()) {
+        await exec('DELETE FROM sessions WHERE token = $1', [token]);
         return null;
       }
-      return { token: row.token, userId: row.user_id, email: row.email, role: row.role, expiresAt: row.expires_at };
+      return { token: row.token, userId: row.user_id, email: row.email, role: row.role, expiresAt };
     },
-    deleteSession(token) {
-      if (token) db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+
+    async deleteSession(token) {
+      if (!token) return;
+      await ensureReady();
+      await exec('DELETE FROM sessions WHERE token = $1', [token]);
     },
 
     // Properties
-    listProperties() {
-      return db.prepare('SELECT * FROM properties ORDER BY sort_order ASC, rowid DESC').all().map(mapProperty);
+    async listProperties() {
+      await ensureReady();
+      const rows = await exec('SELECT * FROM properties ORDER BY sort_order ASC, id DESC');
+      return rows.map(mapProperty);
     },
-    getProperty(id) {
-      return mapProperty(db.prepare('SELECT * FROM properties WHERE id = ?').get(id));
+
+    async getProperty(id) {
+      await ensureReady();
+      const rows = await exec('SELECT * FROM properties WHERE id = $1', [id]);
+      return mapProperty(rows[0] || null);
     },
-    createProperty(p) {
-      const minOrder = db.prepare('SELECT COALESCE(MIN(sort_order), 0) AS m FROM properties').get().m;
-      db.prepare(`
-        INSERT INTO properties
-        (id, sort_order, name, location, city, type, price, beds, baths, area, image, tag, furnishing, possession, amenities, description)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        p.id, minOrder - 1, p.name, p.location, p.city, p.type, p.price, p.beds, p.baths,
-        p.area, p.image, p.tag || 'New listing', p.furnishing, p.possession,
-        JSON.stringify(p.amenities || []), p.description
+
+    async createProperty(p) {
+      await ensureReady();
+      const minRows = await exec('SELECT COALESCE(MIN(sort_order), 0)::int AS m FROM properties');
+      const nextOrder = Number(minRows[0]?.m || 0) - 1;
+      const rows = await exec(
+        `INSERT INTO properties
+         (id, sort_order, name, location, city, type, price, beds, baths, area, image, tag, furnishing, possession, amenities, description)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+         RETURNING *`,
+        [
+          p.id, nextOrder, p.name, p.location, p.city, p.type, Number(p.price), Number(p.beds),
+          Number(p.baths), Number(p.area), p.image, p.tag || 'New listing', p.furnishing,
+          p.possession, JSON.stringify(p.amenities || []), p.description,
+        ]
       );
-      return this.getProperty(p.id);
+      return mapProperty(rows[0] || null);
     },
-    updateProperty(id, p) {
-      const res = db.prepare(`
-        UPDATE properties SET name=?, location=?, city=?, type=?, price=?, beds=?, baths=?, area=?,
-        image=?, tag=?, furnishing=?, possession=?, amenities=?, description=? WHERE id=?
-      `).run(
-        p.name, p.location, p.city, p.type, p.price, p.beds, p.baths, p.area,
-        p.image, p.tag || 'New listing', p.furnishing, p.possession,
-        JSON.stringify(p.amenities || []), p.description, id
+
+    async updateProperty(id, p) {
+      await ensureReady();
+      const rows = await exec(
+        `UPDATE properties
+         SET name=$1, location=$2, city=$3, type=$4, price=$5, beds=$6, baths=$7, area=$8,
+             image=$9, tag=$10, furnishing=$11, possession=$12, amenities=$13, description=$14
+         WHERE id=$15
+         RETURNING *`,
+        [
+          p.name, p.location, p.city, p.type, Number(p.price), Number(p.beds), Number(p.baths),
+          Number(p.area), p.image, p.tag || 'New listing', p.furnishing, p.possession,
+          JSON.stringify(p.amenities || []), p.description, id,
+        ]
       );
-      return res.changes ? this.getProperty(id) : null;
+      return mapProperty(rows[0] || null);
     },
-    deleteProperty(id) {
-      return db.prepare('DELETE FROM properties WHERE id = ?').run(id).changes > 0;
+
+    async deleteProperty(id) {
+      await ensureReady();
+      const rows = await exec('DELETE FROM properties WHERE id = $1 RETURNING id', [id]);
+      return rows.length > 0;
     },
 
     // Inquiries & Kanban leads
-    listInquiries() {
-      return db.prepare('SELECT * FROM inquiries ORDER BY created_at DESC').all().map(mapInquiry);
+    async listInquiries() {
+      await ensureReady();
+      const rows = await exec('SELECT * FROM inquiries ORDER BY created_at DESC');
+      return rows.map(mapInquiry);
     },
-    createInquiry(entry) {
-      db.prepare('INSERT INTO inquiries (id, name, email, message, property_id, stage, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .run(entry.id, entry.name, entry.email, entry.message, entry.propertyId || null, entry.stage || 'New', entry.createdAt);
-      return mapInquiry(db.prepare('SELECT * FROM inquiries WHERE id = ?').get(entry.id));
+
+    async createInquiry(entry) {
+      await ensureReady();
+      const rows = await exec(
+        `INSERT INTO inquiries (id, name, email, message, property_id, stage, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         RETURNING *`,
+        [entry.id, entry.name, entry.email, entry.message, entry.propertyId || null, entry.stage || 'New', entry.createdAt]
+      );
+      return mapInquiry(rows[0] || null);
     },
-    updateInquiryStage(id, stage) {
-      const res = db.prepare('UPDATE inquiries SET stage = ? WHERE id = ?').run(stage, id);
-      return res.changes ? mapInquiry(db.prepare('SELECT * FROM inquiries WHERE id = ?').get(id)) : null;
+
+    async updateInquiryStage(id, stage) {
+      await ensureReady();
+      const rows = await exec(
+        'UPDATE inquiries SET stage = $1 WHERE id = $2 RETURNING *',
+        [stage, id]
+      );
+      return mapInquiry(rows[0] || null);
     },
 
     // Visits
-    listVisits() {
-      return db.prepare('SELECT * FROM visits ORDER BY created_at DESC').all().map(mapVisit);
+    async listVisits() {
+      await ensureReady();
+      const rows = await exec('SELECT * FROM visits ORDER BY created_at DESC');
+      return rows.map(mapVisit);
     },
-    createVisit(v) {
-      db.prepare(`
-        INSERT INTO visits (id, property_id, name, email, phone, date, slot, mode, notes, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(v.id, v.propertyId, v.name, v.email, v.phone || '', v.date, v.slot, v.mode, v.notes || '', v.status || 'Confirmed', v.createdAt);
-      return mapVisit(db.prepare('SELECT * FROM visits WHERE id = ?').get(v.id));
+
+    async createVisit(v) {
+      await ensureReady();
+      const rows = await exec(
+        `INSERT INTO visits (id, property_id, name, email, phone, date, slot, mode, notes, status, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         RETURNING *`,
+        [v.id, v.propertyId, v.name, v.email, v.phone || '', v.date, v.slot, v.mode, v.notes || '', v.status || 'Confirmed', v.createdAt]
+      );
+      return mapVisit(rows[0] || null);
     },
-    updateVisitStatus(id, status) {
-      const res = db.prepare('UPDATE visits SET status = ? WHERE id = ?').run(status, id);
-      return res.changes ? mapVisit(db.prepare('SELECT * FROM visits WHERE id = ?').get(id)) : null;
+
+    async updateVisitStatus(id, status) {
+      await ensureReady();
+      const rows = await exec(
+        'UPDATE visits SET status = $1 WHERE id = $2 RETURNING *',
+        [status, id]
+      );
+      return mapVisit(rows[0] || null);
     },
 
     // Interior Projects & Consultations
-    listProjects() {
-      return db.prepare('SELECT * FROM interior_projects ORDER BY created_at DESC, rowid DESC').all().map(mapProject);
+    async listProjects() {
+      await ensureReady();
+      const rows = await exec('SELECT * FROM interior_projects ORDER BY created_at DESC, id DESC');
+      return rows.map(mapProject);
     },
-    getProject(id) {
-      return mapProject(db.prepare('SELECT * FROM interior_projects WHERE id = ?').get(id));
+
+    async getProject(id) {
+      await ensureReady();
+      const rows = await exec('SELECT * FROM interior_projects WHERE id = $1', [id]);
+      return mapProject(rows[0] || null);
     },
-    createProject(p) {
-      db.prepare(`
-        INSERT INTO interior_projects
-        (id, title, client, city, style_id, tier, area, budget, stage, progress, designer, due_date, rooms, last_client_approval, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        p.id, p.title, p.client, p.city, p.styleId, p.tier, p.area, p.budget,
-        p.stage, p.progress, p.designer, p.dueDate, p.rooms, null, new Date().toISOString()
+
+    async createProject(p) {
+      await ensureReady();
+      const rows = await exec(
+        `INSERT INTO interior_projects
+         (id, title, client, city, style_id, tier, area, budget, stage, progress, designer, due_date, rooms, last_client_approval, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+         RETURNING *`,
+        [
+          p.id, p.title, p.client, p.city, p.styleId, p.tier, Number(p.area), Number(p.budget),
+          p.stage, Number(p.progress), p.designer, p.dueDate, Number(p.rooms),
+          null, new Date().toISOString(),
+        ]
       );
-      return this.getProject(p.id);
+      return mapProject(rows[0] || null);
     },
-    updateProject(id, p) {
-      const res = db.prepare(`
-        UPDATE interior_projects SET title=?, client=?, city=?, style_id=?, tier=?, area=?, budget=?,
-        stage=?, progress=?, designer=?, due_date=?, rooms=?, last_client_approval=? WHERE id=?
-      `).run(
-        p.title, p.client, p.city, p.styleId, p.tier, p.area, p.budget,
-        p.stage, p.progress, p.designer, p.dueDate, p.rooms,
-        p.lastClientApproval ? JSON.stringify(p.lastClientApproval) : null, id
+
+    async updateProject(id, p) {
+      await ensureReady();
+      const rows = await exec(
+        `UPDATE interior_projects
+         SET title=$1, client=$2, city=$3, style_id=$4, tier=$5, area=$6, budget=$7,
+             stage=$8, progress=$9, designer=$10, due_date=$11, rooms=$12, last_client_approval=$13
+         WHERE id=$14
+         RETURNING *`,
+        [
+          p.title, p.client, p.city, p.styleId, p.tier, Number(p.area), Number(p.budget),
+          p.stage, Number(p.progress), p.designer, p.dueDate, Number(p.rooms),
+          p.lastClientApproval ? JSON.stringify(p.lastClientApproval) : null, id,
+        ]
       );
-      return res.changes ? this.getProject(id) : null;
+      return mapProject(rows[0] || null);
     },
-    deleteProject(id) {
-      return db.prepare('DELETE FROM interior_projects WHERE id = ?').run(id).changes > 0;
+
+    async deleteProject(id) {
+      await ensureReady();
+      const rows = await exec('DELETE FROM interior_projects WHERE id = $1 RETURNING id', [id]);
+      return rows.length > 0;
     },
-    listConsultations() {
-      return db.prepare('SELECT * FROM consultations ORDER BY created_at DESC').all().map(mapConsultation);
+
+    async listConsultations() {
+      await ensureReady();
+      const rows = await exec('SELECT * FROM consultations ORDER BY created_at DESC');
+      return rows.map(mapConsultation);
     },
-    createConsultation(c) {
-      db.prepare(`
-        INSERT INTO consultations (id, name, email, phone, city, style_id, tier, area, budget, rooms, notes, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        c.id, c.name, c.email, c.phone || '', c.city || '', c.styleId, c.tier,
-        c.area || 0, c.budget || 0, JSON.stringify(c.rooms || []), c.notes || '', c.createdAt
+
+    async createConsultation(c) {
+      await ensureReady();
+      const rows = await exec(
+        `INSERT INTO consultations (id, name, email, phone, city, style_id, tier, area, budget, rooms, notes, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+         RETURNING *`,
+        [
+          c.id, c.name, c.email, c.phone || '', c.city || '', c.styleId, c.tier,
+          Number(c.area || 0), Number(c.budget || 0), JSON.stringify(c.rooms || []),
+          c.notes || '', c.createdAt,
+        ]
       );
-      return mapConsultation(db.prepare('SELECT * FROM consultations WHERE id = ?').get(c.id));
+      return mapConsultation(rows[0] || null);
     },
   };
 }
